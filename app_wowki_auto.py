@@ -1,0 +1,759 @@
+import os
+import sqlite3
+import json
+from datetime import datetime
+import folium
+import numpy as np
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+from streamlit_folium import st_folium
+
+st.set_page_config(page_title="JalDrishti - Urban Lake Monitor", layout="wide")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SATELLITE_CSV = os.path.join(BASE_DIR, "sentinel2_durgam_cheruvu.csv")
+NDWI_IMG = os.path.join(BASE_DIR, "durgam_ndwi.png")
+TELEMETRY_SIM_JSON = os.path.join(BASE_DIR, "telemetry_sim.json")
+BOUNDARY_FILES = {
+    "Durgam Cheruvu": os.path.join(BASE_DIR, "durgam_boundary.geojson"),
+    "Hussain Sagar": os.path.join(BASE_DIR, "hussain_sagar_boundary.geojson"),
+    "Osman Sagar": os.path.join(BASE_DIR, "osman_sagar_boundary.geojson"),
+}
+DB_PATH = os.path.join(BASE_DIR, "reports.db")
+PHOTOS_DIR = os.path.join(BASE_DIR, "report_photos")
+
+os.makedirs(PHOTOS_DIR, exist_ok=True)
+
+# --- MULTI-LAKE REGISTRY ---
+LAKES = {
+    "Durgam Cheruvu (Live Pilot - Sentinel-2)": {
+        "short_name": "Durgam Cheruvu",
+        "coords": [17.4311, 78.3866],
+        "zoom": 15,
+        "radius": 380,
+        "zone": "GHMC West Zone (Serilingampally)",
+        "agency": "GHMC Lake Protection Force",
+        "data_mode": "Real Sentinel-2 NDWI + Digital Twin IoT + SQLite",
+        "use_real_csv": True,
+        "peak_area_ha": 29.94,
+        "current_area_ha": 24.40,
+        "default_t": 18,
+        "default_w": 12,
+        "sample_lat": 17.4315,
+        "sample_lon": 78.3880,
+        "fallback_sat": {
+            "Year": ["2018", "2020", "2022", "2024", "2026"],
+            "Scene_Date": ["2018-03-05", "2020-03-29", "2022-04-28", "2024-04-27", "2026-04-29"],
+            "Cloud_Cover_Pct": [0.01, 0.06, 0.0, 0.0, 0.0],
+            "Water_Pixels_10m": [2537, 2986, 2994, 2907, 2440],
+            "Water_Spread_Ha": [25.37, 29.86, 29.94, 29.07, 24.40],
+            "Mean_Water_NDWI": [0.22, 0.24, 0.24, 0.23, 0.21],
+        },
+    },
+    "Hussain Sagar (City Expansion Demo)": {
+        "short_name": "Hussain Sagar",
+        "coords": [17.4237, 78.4740],
+        "zoom": 13,
+        "radius": 1100,
+        "zone": "GHMC Central Zone (Khairatabad / Tank Bund)",
+        "agency": "HMDA / GHMC Lake Division",
+        "data_mode": "Scalability Demo Node (Historical Baseline + Digital Twin IoT)",
+        "use_real_csv": False,
+        "peak_area_ha": 440.00,
+        "current_area_ha": 398.20,
+        "default_t": 54,
+        "default_w": 28,
+        "sample_lat": 17.4250,
+        "sample_lon": 78.4765,
+        "fallback_sat": {
+            "Year": ["2018", "2020", "2022", "2024", "2026"],
+            "Scene_Date": ["2018-03-05", "2020-03-29", "2022-04-28", "2024-04-27", "2026-04-29"],
+            "Cloud_Cover_Pct": [0.10, 0.05, 0.02, 0.0, 0.0],
+            "Water_Pixels_10m": [43800, 44000, 42950, 41200, 39820],
+            "Water_Spread_Ha": [438.00, 440.00, 429.50, 412.00, 398.20],
+            "Mean_Water_NDWI": [0.19, 0.21, 0.20, 0.18, 0.17],
+        },
+    },
+    "Osman Sagar (Reservoir Expansion Demo)": {
+        "short_name": "Osman Sagar",
+        "coords": [17.3747, 78.2878],
+        "zoom": 12,
+        "radius": 2400,
+        "zone": "HMWSSB / Gandipet Catchment",
+        "agency": "HMWSSB Catchment Protection Cell",
+        "data_mode": "Scalability Demo Node (Catchment Baseline + Digital Twin IoT)",
+        "use_real_csv": False,
+        "peak_area_ha": 2478.60,
+        "current_area_ha": 2290.50,
+        "default_t": 22,
+        "default_w": 19,
+        "sample_lat": 17.3760,
+        "sample_lon": 78.2910,
+        "fallback_sat": {
+            "Year": ["2018", "2020", "2022", "2024", "2026"],
+            "Scene_Date": ["2018-03-05", "2020-03-29", "2022-04-28", "2024-04-27", "2026-04-29"],
+            "Cloud_Cover_Pct": [0.02, 0.04, 0.01, 0.0, 0.0],
+            "Water_Pixels_10m": [241200, 247860, 245100, 236800, 229050],
+            "Water_Spread_Ha": [2412.00, 2478.60, 2451.00, 2368.00, 2290.50],
+            "Mean_Water_NDWI": [0.27, 0.29, 0.28, 0.26, 0.25],
+        },
+    },
+}
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS citizen_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            time_str TEXT NOT NULL,
+            category TEXT NOT NULL,
+            description TEXT NOT NULL,
+            lat REAL NOT NULL,
+            lon REAL NOT NULL,
+            status TEXT NOT NULL,
+            photo_path TEXT,
+            lake_name TEXT NOT NULL DEFAULT 'Durgam Cheruvu'
+        )
+        """
+    )
+
+    # Migrate databases created by earlier dashboard versions.
+    columns = {row[1] for row in cur.execute("PRAGMA table_info(citizen_reports)").fetchall()}
+    if "lake_name" not in columns:
+        cur.execute("ALTER TABLE citizen_reports ADD COLUMN lake_name TEXT")
+
+    # Assign legacy rows to the nearest registered lake using their coordinates.
+    legacy_rows = cur.execute(
+        "SELECT id, lat, lon FROM citizen_reports WHERE lake_name IS NULL OR lake_name = ''"
+    ).fetchall()
+    for report_id, lat, lon in legacy_rows:
+        nearest_lake = min(
+            LAKES.values(),
+            key=lambda item: (item["coords"][0] - float(lat)) ** 2
+                             + (item["coords"][1] - float(lon)) ** 2,
+        )
+        cur.execute(
+            "UPDATE citizen_reports SET lake_name = ? WHERE id = ?",
+            (nearest_lake["short_name"], report_id),
+        )
+
+    count = cur.execute("SELECT COUNT(*) FROM citizen_reports").fetchone()[0]
+    if count == 0:
+        seed_rows = [
+            (
+                "2026-12-09 09:15",
+                "Waste Disposal",
+                "Plastic waste accumulation near northern shoreline",
+                17.4328,
+                78.3872,
+                "Verified",
+                "",
+                "Durgam Cheruvu",
+            ),
+            (
+                "2026-12-10 07:40",
+                "Suspected Pollution",
+                "Foaming and murky runoff near inlet",
+                17.4295,
+                78.3855,
+                "Pending Review",
+                "",
+                "Durgam Cheruvu",
+            ),
+        ]
+        cur.executemany(
+            """
+            INSERT INTO citizen_reports
+            (time_str, category, description, lat, lon, status, photo_path, lake_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            seed_rows,
+        )
+    conn.commit()
+    conn.close()
+
+
+def fetch_reports(lake_name: str) -> pd.DataFrame:
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query(
+        """
+        SELECT id, time_str AS Time, lake_name AS Lake, category AS Category,
+               description AS Description, lat AS Lat, lon AS Lon,
+               status AS Status, photo_path AS Photo
+        FROM citizen_reports
+        WHERE lake_name = ?
+        ORDER BY id DESC
+        """,
+        conn,
+        params=(lake_name,),
+    )
+    conn.close()
+    return df
+
+
+def insert_report(lake_name: str, category: str, description: str, lat: float,
+                  lon: float, status: str, photo_path: str):
+    time_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO citizen_reports
+        (time_str, category, description, lat, lon, status, photo_path, lake_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (time_str, category, description, lat, lon, status, photo_path, lake_name),
+    )
+    conn.commit()
+    conn.close()
+
+
+def build_esp32_telemetry(profile: str, sensor_offset: float):
+    timestamps = ["06:00", "07:00", "08:00", "09:00", "10:00", "11:00"]
+    rng = np.random.default_rng(101)
+
+    if profile == "Steady Baseline":
+        base_level = np.array([2.42, 2.42, 2.41, 2.41, 2.40, 2.40])
+        base_turb = np.array([13.5, 14.2, 15.0, 15.8, 16.2, 15.6])
+    elif profile == "Runoff Turbidity Spike":
+        base_level = np.array([2.42, 2.43, 2.46, 2.48, 2.47, 2.45])
+        base_turb = np.array([15.0, 22.4, 48.6, 76.2, 68.5, 59.0])
+    else:  # Sudden Water Drop + Contamination
+        base_level = np.array([2.40, 2.32, 2.18, 2.01, 1.88, 1.82])
+        base_turb = np.array([18.0, 35.0, 64.0, 88.5, 94.0, 91.2])
+
+    water_level_m = np.round(
+        np.clip(base_level + rng.normal(0, 0.015, size=6) + (sensor_offset * 0.02), 0.5, 4.5), 2
+    )
+    turbidity_ntu = np.round(
+        np.clip(base_turb + rng.normal(0, 1.5, size=6) + (sensor_offset * 3.0), 1.0, 150.0), 1
+    )
+    adc_voltage_v = np.round(np.clip(0.4 + (turbidity_ntu / 100.0) * 2.5, 0.0, 3.3), 2)
+
+    return pd.DataFrame(
+        {
+            "Time": timestamps,
+            "Water_Level_m": water_level_m,
+            "Turbidity_NTU": turbidity_ntu,
+            "SEN0189_ADC_V": adc_voltage_v,
+        }
+    )
+
+
+def load_sim_telemetry(path=TELEMETRY_SIM_JSON):
+    """Load one JSON snapshot exported from the Wokwi ESP32 simulation."""
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        required_fields = ("device_id", "water_level_m", "turbidity_ntu", "source")
+        if not isinstance(data, dict) or not all(field in data for field in required_fields):
+            return None
+
+        water_level = float(data["water_level_m"])
+        turbidity = float(data["turbidity_ntu"])
+        if not (0 <= water_level <= 10 and 0 <= turbidity <= 1000):
+            return None
+
+        return {
+            "device_id": str(data["device_id"]),
+            "water_level_m": water_level,
+            "turbidity_ntu": turbidity,
+            "source": str(data["source"]),
+            "pins": data.get("pins", {}),
+        }
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+init_db()
+
+# --- SIDEBAR: MULTI-LAKE SWITCHER & CONTROLS ---
+st.sidebar.header("Lake Registry & Controls")
+selected_lake_label = st.sidebar.selectbox(
+    "Select Urban Lake / Reservoir",
+    list(LAKES.keys()),
+    index=0,
+)
+lake = LAKES[selected_lake_label]
+# Reports are scoped to the currently selected lake throughout the dashboard.
+reports_df = fetch_reports(lake["short_name"])
+
+st.sidebar.caption(f"**Zone:** {lake['zone']}")
+st.sidebar.divider()
+st.sidebar.subheader("Digital Twin / Stress-Test Controls")
+
+# The JSON file is a saved Wokwi snapshot; it is not a continuous live connection.
+sim_telemetry = load_sim_telemetry()
+telemetry_mode = st.sidebar.radio(
+    "IoT Telemetry Source",
+    ["Digital Twin Profile", "Wokwi JSON Snapshot"],
+    index=1 if sim_telemetry is not None else 0,
+)
+
+scenario = st.sidebar.selectbox(
+    "Select Lake Condition Scenario",
+    ["Normal Baseline", "Moderate Turbidity Spike", "Critical Encroachment & Pollution Alert"],
+)
+
+# Load real Sentinel-2 CSV for Durgam Cheruvu, or baseline data for expansion demo lakes
+has_real_satellite = lake["use_real_csv"] and os.path.exists(SATELLITE_CSV)
+if has_real_satellite:
+    sat_df = pd.read_csv(SATELLITE_CSV)
+    current_row = sat_df.iloc[-1]
+    peak_ha = float(sat_df["Water_Spread_Ha"].max())
+    current_ha = float(current_row["Water_Spread_Ha"])
+    current_date = str(current_row["Scene_Date"])
+else:
+    sat_df = pd.DataFrame(lake["fallback_sat"])
+    peak_ha = float(sat_df["Water_Spread_Ha"].max())
+    current_ha = float(lake["current_area_ha"])
+    current_date = str(sat_df.iloc[-1]["Scene_Date"])
+
+loss_vs_peak_pct = round(max(0.0, ((peak_ha - current_ha) / max(peak_ha, 1e-6)) * 100.0), 2)
+auto_s_score = min(100, max(0, round(loss_vs_peak_pct * 4)))
+kpi_delta = f"-{loss_vs_peak_pct:.2f}% vs peak ({peak_ha:.2f} ha)"
+
+if scenario == "Normal Baseline":
+    default_t, default_w = lake["default_t"], lake["default_w"]
+    s_default = auto_s_score
+    default_iot_profile = "Steady Baseline"
+elif scenario == "Moderate Turbidity Spike":
+    default_t, default_w = max(62, lake["default_t"]), max(28, lake["default_w"])
+    s_default = max(auto_s_score, 50)
+    default_iot_profile = "Runoff Turbidity Spike"
+else:
+    default_t, default_w = 84, 72
+    s_default = max(auto_s_score, 82)
+    default_iot_profile = "Sudden Water Drop + Contamination"
+
+# Satellite risk remains a user-adjustable scenario input. IoT risk inputs are
+# derived from the selected telemetry source when a valid Wokwi snapshot is used.
+s_score = st.sidebar.slider("Satellite Water-Spread Loss Risk (S)", 0, 100, s_default)
+
+using_wokwi_snapshot = telemetry_mode == "Wokwi JSON Snapshot" and sim_telemetry is not None
+if using_wokwi_snapshot:
+    # Demonstration normalisation: 0–300 NTU maps to 0–100 turbidity risk.
+    # Water-level anomaly uses 3.0 m as an illustrative reference level; replace
+    # this with a site-calibrated reference before treating the score operationally.
+    t_score = int(np.clip(round((sim_telemetry["turbidity_ntu"] / 300.0) * 100), 0, 100))
+    level_deficit = max(0.0, 3.0 - sim_telemetry["water_level_m"])
+    w_score = int(np.clip(round((level_deficit / 3.0) * 100), 0, 100))
+    st.sidebar.metric("Wokwi turbidity risk (T)", f"{t_score}/100")
+    st.sidebar.metric("Wokwi water-level anomaly risk (W)", f"{w_score}/100")
+    st.sidebar.caption("T and W are calculated from the saved Wokwi snapshot; they are not manually adjustable in this mode.")
+elif telemetry_mode == "Wokwi JSON Snapshot" and sim_telemetry is None:
+    st.sidebar.warning("telemetry_sim.json is missing or invalid. Digital Twin defaults are being used.")
+    t_score = st.sidebar.slider("IoT Turbidity Risk (T)", 0, 100, default_t)
+    w_score = st.sidebar.slider("IoT Water-Level Anomaly Risk (W)", 0, 100, default_w)
+else:
+    t_score = st.sidebar.slider("IoT Turbidity Risk (T)", 0, 100, default_t)
+    w_score = st.sidebar.slider("IoT Water-Level Anomaly Risk (W)", 0, 100, default_w)
+
+verified_count = int((reports_df["Status"] == "Verified").sum())
+unverified_count = int((reports_df["Status"] == "Pending Review").sum())
+c_score = min(100, int(100 * (verified_count + 0.25 * unverified_count) / 4))
+
+# Weighted contribution of each component to the overall risk score.
+risk_contributions = {
+    "Satellite water-spread risk (30%)": 0.30 * s_score,
+    "IoT turbidity risk (25%)": 0.25 * t_score,
+    "Water-level anomaly risk (20%)": 0.20 * w_score,
+    "Citizen-report risk (25%)": 0.25 * c_score,
+}
+risk_score_raw = sum(risk_contributions.values())
+risk_score = round(risk_score_raw)
+health_score = 100 - risk_score
+
+if risk_score <= 25:
+    risk_label = "Low Risk"
+elif risk_score <= 50:
+    risk_label = "Moderate Risk"
+elif risk_score <= 75:
+    risk_label = "High Risk"
+else:
+    risk_label = "Critical Risk"
+
+# --- HEADER & KPI CARDS ---
+st.title("JalDrishti: Smart Urban Lake Monitoring System")
+st.caption(f"Active Lake: {lake['short_name']}, Hyderabad | {lake['zone']} | {lake['data_mode']}")
+
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Overall Risk Score (R)", f"{risk_score} / 100", risk_label)
+col2.metric("Lake Health Score", f"{health_score} / 100")
+col3.metric("Water Spread (NDWI)", f"{current_ha:.2f} ha", kpi_delta)
+col4.metric("Active Citizen Reports", len(reports_df))
+
+with st.expander("View risk-score calculation and parameter contributions", expanded=True):
+    st.caption("Risk score = 0.30S + 0.25T + 0.20W + 0.25C. Contributions are weighted points out of 100.")
+    risk_breakdown_df = pd.DataFrame(
+        [{"Parameter": name, "Input risk (0–100)": value,
+          "Weight": weight, "Weighted contribution": contribution}
+         for (name, value, weight, contribution) in [
+             ("Satellite water-spread (S)", s_score, 0.30, risk_contributions["Satellite water-spread risk (30%)"]),
+             ("IoT turbidity (T)", t_score, 0.25, risk_contributions["IoT turbidity risk (25%)"]),
+             ("Water-level anomaly (W)", w_score, 0.20, risk_contributions["Water-level anomaly risk (20%)"]),
+             ("Citizen reports (C)", c_score, 0.25, risk_contributions["Citizen-report risk (25%)"]),
+         ]]
+    )
+    st.dataframe(risk_breakdown_df, hide_index=True, use_container_width=True)
+    st.metric("Calculated risk before rounding", f"{risk_score_raw:.2f} / 100")
+    st.caption(f"Citizen-report input C = {c_score}/100, calculated from {verified_count} verified and {unverified_count} pending reports for {lake['short_name']} only.")
+
+# --- MUNICIPAL ACTION & ALERT ENGINE ---
+if risk_score > 60:
+    st.markdown(
+        """
+        <style>
+        @keyframes flash-beacon {
+            0%   { background-color: #ff1e1e; box-shadow: 0 0 18px #ff1e1e; }
+            50%  { background-color: #7a0000; box-shadow: 0 0 4px #7a0000; }
+            100% { background-color: #ff1e1e; box-shadow: 0 0 18px #ff1e1e; }
+        }
+        .beacon-alert {
+            animation: flash-beacon 1s infinite;
+            color: white;
+            font-weight: bold;
+            text-align: center;
+            padding: 12px;
+            border-radius: 8px;
+            margin-bottom: 12px;
+            font-size: 18px;
+            letter-spacing: 0.5px;
+        }
+        </style>
+        <div class="beacon-alert">
+            CRITICAL RISK BEACON ACTIVE — DISPATCH REQUIRED
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.error(
+        f"**DISPATCH REQUIRED ({risk_label} — Score: {risk_score}/100):** "
+        f"Possible encroachment or inflow anomaly detected at **{lake['short_name']}**. "
+        f"Recommended Action: Dispatch **{lake['agency']}** for field verification within 48 hours."
+    )
+    # Browsers block sound that plays by itself. This button counts as a click,
+    # so the 880 Hz alert tone is allowed to play after it is pressed.
+    components.html(
+        """
+        <style>
+          body { margin: 0; font-family: sans-serif; }
+          #snd {
+            width: 100%; padding: 12px 16px; font-size: 16px; font-weight: bold;
+            color: white; background: #b00000; border: none; border-radius: 8px;
+            cursor: pointer;
+          }
+          #snd:hover { background: #d00000; }
+        </style>
+        <button id="snd">🔊 Click to sound the alert</button>
+        <script>
+          let ctx = null;
+          let played = false;
+          const btn = document.getElementById("snd");
+
+          function beep() {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "square";
+            osc.frequency.value = 880;
+            gain.gain.value = 0.25;
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.3);
+          }
+
+          function playAlert() {
+            if (played) return;
+            played = true;
+            let n = 0;
+            beep();
+            const t = setInterval(function () {
+              beep();
+              n += 1;
+              if (n >= 5) clearInterval(t);
+            }, 700);
+            btn.innerText = "🔊 ALERT SOUNDING";
+          }
+
+          // 1) Try to play automatically (works if the browser allows sound for this site)
+          try {
+            ctx = new (window.AudioContext || window.webkitAudioContext)();
+            ctx.resume();
+            setTimeout(function () {
+              if (ctx.state === "running") playAlert();
+            }, 400);
+          } catch (e) {}
+
+          // 2) Backup: clicking the button always works
+          btn.onclick = function () {
+            try {
+              ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+              ctx.resume();
+              playAlert();
+            } catch (e) {
+              btn.innerText = "Sound not supported in this browser";
+            }
+          };
+        </script>
+        """,
+        height=60,
+    )
+elif risk_score > 40:
+    st.warning(
+        f"**ADVISORY ({risk_label} — Score: {risk_score}/100):** "
+        f"Elevated risk indicators detected at **{lake['short_name']}**. "
+        f"Cross-verify with upcoming Sentinel-2 pass and **{lake['agency']}** patrol logs."
+    )
+
+# Downloadable Municipal Inspection Summary CSV
+report_summary_df = pd.DataFrame(
+    [
+        {
+            "Generated_At": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "Lake_Name": lake["short_name"],
+            "Municipal_Zone": lake["zone"],
+            "Assigned_Agency": lake["agency"],
+            "Risk_Score": risk_score,
+            "Risk_Level": risk_label,
+            "Health_Score": health_score,
+            "Current_Area_Ha": current_ha,
+            "Peak_Area_Ha": peak_ha,
+            "Area_Loss_Pct": loss_vs_peak_pct,
+            "Satellite_Risk_S": s_score,
+            "IoT_Turbidity_Risk_T": t_score,
+            "IoT_Level_Risk_W": w_score,
+            "Citizen_Reports_Total": len(reports_df),
+            "Verified_Reports": verified_count,
+        }
+    ]
+)
+st.download_button(
+    label=f"Download {lake['short_name']} Inspection Report (CSV)",
+    data=report_summary_df.to_csv(index=False).encode("utf-8"),
+    file_name=f"jaldrishthi_{lake['short_name'].lower().replace(' ', '_')}_report.csv",
+    mime="text/csv",
+)
+
+st.divider()
+
+tab1, tab2, tab3 = st.tabs([
+    "1. Geospatial Map & Citizen Reports",
+    "2. Sentinel-2 NDWI Historical Trend",
+    "3. ESP32 IoT Sensor Feed",
+])
+
+with tab1:
+    left, right = st.columns([2, 1])
+    with left:
+        st.subheader(f"{lake['short_name']} Geospatial Overview")
+        m = folium.Map(
+            location=lake["coords"],
+            zoom_start=lake["zoom"],
+            tiles="OpenStreetMap",
+        )
+
+        # Existing reference zone around the selected lake
+        folium.Circle(
+            location=lake["coords"],
+            radius=lake["radius"],
+            color="#0077b6",
+            fill=True,
+            fill_opacity=0.08,
+            popup=f"{lake['short_name']} Reference Zone ({lake['zone']})",
+        ).add_to(m)
+
+        # --- OPENSTREETMAP LAKE BOUNDARY ---
+        # Mapped shoreline is a reference layer, separate from Sentinel-2 water spread.
+        boundary_path = BOUNDARY_FILES.get(lake["short_name"])
+
+        if boundary_path and os.path.exists(boundary_path):
+            try:
+                with open(boundary_path, "r", encoding="utf-8") as boundary_file:
+                    boundary_data = json.load(boundary_file)
+
+                # Normalize the lake name for Folium's tooltip.
+                # Some OSM relation GeoJSON stores the name under properties.tags.name.
+                for feature in boundary_data.get("features", []):
+                    properties = feature.setdefault("properties", {})
+                    tags = properties.get("tags", {})
+                    properties["name"] = properties.get("name") or tags.get(
+                        "name", lake["short_name"]
+                    )
+
+                folium.GeoJson(
+                    boundary_data,
+                    name=f"{lake['short_name']} mapped boundary (OpenStreetMap)",
+                    style_function=lambda feature: {
+                        "color": "#008C95",
+                        "weight": 3,
+                        "fillColor": "#00A6A6",
+                        "fillOpacity": 0.18,
+                    },
+                    highlight_function=lambda feature: {
+                        "weight": 5,
+                        "fillOpacity": 0.30,
+                    },
+                    tooltip=folium.GeoJsonTooltip(
+                        fields=["name"],
+                        aliases=["Mapped lake:"],
+                    ),
+                ).add_to(m)
+            except (OSError, ValueError, KeyError) as error:
+                st.warning(
+                    f"Could not load the {lake['short_name']} GeoJSON boundary: {error}"
+                )
+        else:
+            st.info(
+                f"Mapped boundary is not available for {lake['short_name']} yet. "
+                f"Expected file: {os.path.basename(boundary_path) if boundary_path else 'not configured'}"
+            )
+
+        # Plot only reports associated with the currently selected lake.
+        for _, r in reports_df.iterrows():
+            pin_color = "red" if r["Status"] == "Verified" else "orange"
+            folium.Marker(
+                [float(r["Lat"]), float(r["Lon"])],
+                popup=f"{r['Category']} ({r['Status']}): {r['Description']}",
+                icon=folium.Icon(color=pin_color),
+            ).add_to(m)
+
+        st_folium(m, width=700, height=420, key=f"map_{lake['short_name']}")
+
+        # --- MAP LEGEND AND DATA SOURCES ---
+        st.markdown("### Map Legend")
+        legend_col1, legend_col2 = st.columns(2)
+        with legend_col1:
+            st.markdown("🟦 **Turquoise polygon** — OpenStreetMap mapped lake boundary")
+            st.markdown("🔵 **Blue circle** — Reference monitoring zone")
+        with legend_col2:
+            st.markdown("🔴 **Red marker** — Verified citizen report")
+            st.markdown("🟠 **Orange marker** — Pending citizen report")
+        st.caption(
+            "Data sources: Lake boundary — OpenStreetMap | "
+            "Water spread — Sentinel-2 NDWI | "
+            "Citizen observations — SQLite report database."
+        )
+
+    with right:
+        st.subheader("Submit Citizen Report")
+        with st.form("citizen_form", clear_on_submit=True):
+            cat = st.selectbox("Issue Category", ["Pollution", "Waste Disposal", "Suspected Encroachment"])
+            desc = st.text_input("Observation Description", f"Observed debris near {lake['short_name']} shoreline")
+            lat = st.number_input("Latitude", value=lake["sample_lat"], format="%.4f")
+            lon = st.number_input("Longitude", value=lake["sample_lon"], format="%.4f")
+            status = st.selectbox("Verification Status", ["Pending Review", "Verified"])
+            uploaded_photo = st.file_uploader("Attach Field Photo (Optional)", type=["png", "jpg", "jpeg"])
+            submitted = st.form_submit_button("Submit Geo-Tagged Report")
+            if submitted:
+                saved_photo_rel = ""
+                if uploaded_photo is not None:
+                    safe_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uploaded_photo.name}"
+                    abs_photo = os.path.join(PHOTOS_DIR, safe_name)
+                    with open(abs_photo, "wb") as f:
+                        f.write(uploaded_photo.getbuffer())
+                    saved_photo_rel = os.path.join("report_photos", safe_name)
+
+                insert_report(lake["short_name"], cat, desc, float(lat), float(lon), status, saved_photo_rel)
+                st.rerun()
+
+    st.subheader(f"Citizen Report Log — {lake['short_name']} (Persisted in SQLite)")
+    st.dataframe(reports_df, use_container_width=True)
+
+    recent_with_photo = reports_df[reports_df["Photo"].astype(str).str.len() > 0]
+    if not recent_with_photo.empty:
+        st.write("**Latest Uploaded Field Evidence**")
+        photo_cols = st.columns(min(3, len(recent_with_photo)))
+        for idx, (_, row) in enumerate(recent_with_photo.head(3).iterrows()):
+            abs_p = os.path.join(BASE_DIR, row["Photo"])
+            if os.path.exists(abs_p):
+                with photo_cols[idx]:
+                    st.image(abs_p, caption=f"#{row['id']} — {row['Category']} ({row['Time']})", use_container_width=True)
+
+with tab2:
+    st.subheader(f"Multi-Temporal Water-Spread Area — {lake['short_name']}")
+    st.caption(
+        r"Formula: $\text{NDWI} = \frac{\text{Band 3 (Green)} - \text{Band 8 (NIR)}}{\text{Band 3 (Green)} + \text{Band 8 (NIR)}}$ | "
+        f"Latest Scene: {current_date} | Mode: {lake['data_mode']}"
+    )
+
+    chart_col, img_col = st.columns([3, 2])
+    with chart_col:
+        st.bar_chart(sat_df.set_index("Year")["Water_Spread_Ha"])
+        st.dataframe(
+            sat_df[["Year", "Scene_Date", "Cloud_Cover_Pct", "Water_Pixels_10m", "Water_Spread_Ha", "Mean_Water_NDWI"]],
+            use_container_width=True,
+        )
+    with img_col:
+        if lake["use_real_csv"] and os.path.exists(NDWI_IMG):
+            st.image(NDWI_IMG, caption=f"Real Sentinel-2 NDWI Raster ({current_date})", use_container_width=True)
+        elif not lake["use_real_csv"]:
+            st.info(
+                f"**Scalability Demo Node ({lake['short_name']}):**\n\n"
+                "To onboard live Sentinel-2 raster imagery for this lake in production, "
+                "plug its boundary GeoJSON into `fetch_sentinel2.py` and schedule the STAC query."
+            )
+        else:
+            st.warning("Run `python fetch_sentinel2.py` to generate `durgam_ndwi.png`.")
+
+    st.info(
+        f"Active water-spread tracking for **{lake['short_name']}** ({lake['zone']}). "
+        "Durgam Cheruvu runs on live cropped 10 m Sentinel-2 Level-2A B03 (Green) and B08 (NIR) pixels."
+    )
+
+with tab3:
+    st.subheader(f"Digital Twin ESP32 Node — {lake['short_name']} (JSN-SR04T & SEN0189)")
+    st.caption("SIMULATED DIGITAL TWIN DATA — hardware-free modeling of ultrasonic water level (JSN-SR04T) and optical turbidity (SEN0189); these are not live physical sensor readings.")
+
+    iot_c1, iot_c2 = st.columns(2)
+    with iot_c1:
+        iot_profile = st.selectbox(
+            "ESP32 Telemetry Profile",
+            ["Steady Baseline", "Runoff Turbidity Spike", "Sudden Water Drop + Contamination"],
+            index=["Steady Baseline", "Runoff Turbidity Spike", "Sudden Water Drop + Contamination"].index(default_iot_profile),
+        )
+    with iot_c2:
+        sensor_offset = st.slider("Virtual Sensor Calibration / Drift Offset", -3.0, 3.0, 0.0, 0.5)
+
+    iot_df = build_esp32_telemetry(iot_profile, sensor_offset)
+
+    using_wokwi_snapshot = telemetry_mode == "Wokwi JSON Snapshot" and sim_telemetry is not None
+    if using_wokwi_snapshot:
+        # The profile remains illustrative history; the final row is the saved Wokwi snapshot.
+        iot_df.loc[iot_df.index[-1], "Water_Level_m"] = round(sim_telemetry["water_level_m"], 2)
+        iot_df.loc[iot_df.index[-1], "Turbidity_NTU"] = round(sim_telemetry["turbidity_ntu"], 1)
+        # Approximate display voltage using the same 0–300 NTU to 0–3.3 V mapping
+        # used in the friend's dashboard code. It is derived, not directly measured in the JSON.
+        iot_df.loc[iot_df.index[-1], "SEN0189_ADC_V"] = round(
+            np.clip((sim_telemetry["turbidity_ntu"] / 300.0) * 3.3, 0.0, 3.3), 2
+        )
+        st.success(
+            f"Loaded saved Wokwi snapshot: {sim_telemetry['device_id']} "
+            f"(source: {sim_telemetry['source']}). This is a snapshot, not a live feed."
+        )
+        st.caption("Earlier chart points are Digital Twin profile values; the final point is the Wokwi snapshot.")
+    else:
+        st.info("Displaying Digital Twin profile data (simulated, not physical sensor measurements).")
+
+    latest_iot = iot_df.iloc[-1]
+    level_delta_m = round(float(latest_iot["Water_Level_m"] - iot_df.iloc[0]["Water_Level_m"]), 2)
+
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Latest Water Level (JSN-SR04T)", f"{latest_iot['Water_Level_m']:.2f} m", f"{level_delta_m:+.2f} m vs 06:00 profile")
+    k2.metric("Latest Turbidity (SEN0189)", f"{latest_iot['Turbidity_NTU']:.1f} NTU")
+    k3.metric("ADC Voltage (derived/display estimate)", f"{latest_iot['SEN0189_ADC_V']:.2f} V / 3.30 V")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.write("**Ultrasonic Water Level (m)**")
+        st.line_chart(iot_df.set_index("Time")["Water_Level_m"])
+    with c2:
+        st.write("**Optical Turbidity (NTU)**")
+        st.line_chart(iot_df.set_index("Time")["Turbidity_NTU"])
+
+    st.dataframe(iot_df.set_index("Time"), use_container_width=True)

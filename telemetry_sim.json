@@ -1,0 +1,12 @@
+
+{
+  "device_id": "wokwi-esp32-01",
+  "pins": {
+    "trig": 5,
+    "echo": 18,
+    "turb": 34
+  },
+  "water_level_m": 0.96,
+  "turbidity_ntu": 63.4,
+  "source": "wokwi_sim"
+}
