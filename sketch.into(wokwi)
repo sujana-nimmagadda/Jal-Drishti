@@ -1,0 +1,103 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+const int TRIG_PIN = 5;
+const int ECHO_PIN = 18;
+const int TURB_PIN = 34;
+
+// Wokwi's simulated internet access only works with this network name.
+const char* WIFI_SSID = "Wokwi-GUEST";
+const char* WIFI_PASS = "";
+
+// ---- CHANGE THESE TWO LINES ----
+const char* THINGSPEAK_API_KEY = "FJUMTA4W3CUEFIQZ";  // paste your Write API Key between the quotes
+const char* LAKE_NAME = "Hussain Sagar";  // "Durgam Cheruvu", "Hussain Sagar" or "Osman Sagar"
+// --------------------------------
+
+unsigned long lastSend = 0;
+// ThingSpeak's free plan ignores updates less than 15 s apart.
+const unsigned long SEND_INTERVAL_MS = 20000;
+
+float readDistanceCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  if (duration == 0) return -1.0;
+  return (duration * 0.0343f) / 2.0f;
+}
+
+void connectWiFi() {
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 8000) {
+    delay(250);
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("{\"wifi\":\"connected\"}");
+  } else {
+    Serial.println("{\"wifi\":\"not connected\"}");
+  }
+}
+
+void sendToThingSpeak(float waterLevelM, float turbidityNtu) {
+  String lake = LAKE_NAME;
+  lake.replace(" ", "%20");
+
+  String url = String("http://api.thingspeak.com/update?api_key=") +
+               THINGSPEAK_API_KEY +
+               "&field1=" + String(waterLevelM, 2) +
+               "&field2=" + String(turbidityNtu, 1) +
+               "&status=" + lake;
+
+  HTTPClient http;
+  http.begin(url);
+  int code = http.GET();
+  String entryId = (code > 0) ? http.getString() : String("-");
+  http.end();
+
+  Serial.print("{\"thingspeak_http\":"); Serial.print(code);
+  Serial.print(",\"entry_id\":\""); Serial.print(entryId);
+  Serial.print("\",\"lake\":\""); Serial.print(LAKE_NAME);
+  Serial.println("\"}");
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  analogReadResolution(12);
+  connectWiFi();
+}
+
+void loop() {
+  float distCm = readDistanceCm();
+  int rawTurb = analogRead(TURB_PIN);
+
+  float waterLevelM = (distCm > 0) ? max(0.0f, 5.0f - (distCm / 100.0f)) : 0.0f;
+  float turbidityNtu = (rawTurb / 4095.0f) * 300.0f;
+
+  Serial.print("{\"device_id\":\"wokwi-esp32-01\",\"lake\":\""); Serial.print(LAKE_NAME);
+  Serial.print("\",\"pins\":{\"trig\":5,\"echo\":18,\"turb\":34},");
+  Serial.print("\"water_level_m\":"); Serial.print(waterLevelM, 2);
+  Serial.print(",\"turbidity_ntu\":"); Serial.print(turbidityNtu, 1);
+  Serial.println(",\"source\":\"wokwi_sim\"}");
+
+  if (millis() - lastSend >= SEND_INTERVAL_MS) {
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("{\"info\":\"WiFi lost, reconnecting\"}");
+      connectWiFi();
+    }
+    if (distCm <= 0) {
+      Serial.println("{\"info\":\"no ultrasonic echo, upload skipped\"}");
+    } else if (WiFi.status() == WL_CONNECTED) {
+      lastSend = millis();
+      sendToThingSpeak(waterLevelM, turbidityNtu);
+    }
+  }
+
+  delay(2000);
+}
