@@ -10,7 +10,7 @@ const char* WIFI_SSID = "Wokwi-GUEST";
 const char* WIFI_PASS = "";
 
 // ---- CHANGE THESE TWO LINES ----
-const char* THINGSPEAK_API_KEY = "FJUMTA4W3CUEFIQZ";  // paste your Write API Key between the quotes
+const char* THINGSPEAK_API_KEY = "";  // paste your Write API Key between the quotes
 const char* LAKE_NAME = "Hussain Sagar";  // "Durgam Cheruvu", "Hussain Sagar" or "Osman Sagar"
 // --------------------------------
 
